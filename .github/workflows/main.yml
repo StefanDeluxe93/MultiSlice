@@ -1,4 +1,3 @@
-
 name: Build
 
 on:
@@ -22,11 +21,23 @@ env:
   HXCPP_COMPILE_RETRIES: '2'
   LINUX_PACKAGES: g++ libx11-dev libxi-dev libxext-dev libxinerama-dev libxrandr-dev libgl-dev libgl1-mesa-dev libasound2-dev libpulse-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libegl-dev libdrm-dev libgbm-dev libdecor-0-dev libxcursor-dev libxss-dev libxxf86vm-dev libudev-dev libdbus-1-dev libvlc-dev libvlccore-dev mold
 
+# Every platform job runs twice through the matrix:
+#   regular   -> no asset optimization. Mobile still uses ASTC, compressed from the original PNGs.
+#                Files: MultiSlice-<Platform>.<ext>
+#   optimized -> full optimization (tools/optimize_assets.py, plus ASTC on mobile).
+#                Files: MultiSlice-<Platform>-Optimized.<ext>
+# Each matrix entry is a separate runner with its own checkout, so the optimizer
+# (which rewrites ./assets in place) can never touch the regular build.
+
 jobs:
   windows:
-    name: Windows
+    name: Windows (${{ matrix.variant }})
     runs-on: windows-latest
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [regular, optimized]
     permissions:
       contents: write
       actions: write
@@ -35,6 +46,7 @@ jobs:
         shell: bash
     env:
       lime_addons_profile: fast
+      VARIANT_SUFFIX: ${{ matrix.variant == 'optimized' && '-Optimized' || '' }}
     steps:
       - name: Use the work drive for temporary files
         shell: pwsh
@@ -82,6 +94,7 @@ jobs:
         run: haxelib run lime rebuild windows -64 -release -nocffi
 
       - name: Optimize Assets
+        if: matrix.variant == 'optimized'
         uses: ./.github/actions/optimize-assets
         with:
           platform: windows
@@ -107,21 +120,21 @@ jobs:
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
-          name: MultiSlice-Windows
+          name: MultiSlice-Windows${{ env.VARIANT_SUFFIX }}
           path: export/release/windows/bin
           if-no-files-found: error
           compression-level: 1
 
       - name: Package pre-release
         if: github.event_name != 'pull_request'
-        run: (cd export/release/windows/bin && 7z a -tzip -mx=7 -mmt=on -bso0 "$GITHUB_WORKSPACE/MultiSlice-Windows.zip" .)
+        run: (cd export/release/windows/bin && 7z a -tzip -mx=7 -mmt=on -bso0 "$GITHUB_WORKSPACE/MultiSlice-Windows${VARIANT_SUFFIX}.zip" .)
 
       - name: Publish pre-release
         if: github.event_name != 'pull_request'
         uses: ./.github/actions/publish-prerelease
         with:
-          file: MultiSlice-Windows.zip
-          platform: Windows
+          file: MultiSlice-Windows${{ env.VARIANT_SUFFIX }}.zip
+          platform: Windows (${{ matrix.variant }})
 
       - name: Save compile cache
         if: always()
@@ -131,12 +144,18 @@ jobs:
           hxcpp-ref: ${{ steps.setup.outputs.hxcpp-ref }}
 
   linux:
-    name: Linux
+    name: Linux (${{ matrix.variant }})
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [regular, optimized]
     permissions:
       contents: write
       actions: write
+    env:
+      VARIANT_SUFFIX: ${{ matrix.variant == 'optimized' && '-Optimized' || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -175,6 +194,7 @@ jobs:
         run: haxelib run lime rebuild linux -64 -release -nocffi
 
       - name: Optimize Assets
+        if: matrix.variant == 'optimized'
         uses: ./.github/actions/optimize-assets
         with:
           platform: linux
@@ -198,13 +218,13 @@ jobs:
         run: node tools/shrink_build.mjs export/release/linux/bin --platform linux
 
       - name: Package build
-        run: tar -cf - -C export/release/linux/bin . | xz -T0 -6 > MultiSlice-Linux.tar.xz
+        run: tar -cf - -C export/release/linux/bin . | xz -T0 -6 > "MultiSlice-Linux${VARIANT_SUFFIX}.tar.xz"
 
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
-          name: MultiSlice-Linux
-          path: MultiSlice-Linux.tar.xz
+          name: MultiSlice-Linux${{ env.VARIANT_SUFFIX }}
+          path: MultiSlice-Linux${{ env.VARIANT_SUFFIX }}.tar.xz
           if-no-files-found: error
           compression-level: 0
 
@@ -212,8 +232,8 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: ./.github/actions/publish-prerelease
         with:
-          file: MultiSlice-Linux.tar.xz
-          platform: Linux
+          file: MultiSlice-Linux${{ env.VARIANT_SUFFIX }}.tar.xz
+          platform: Linux (${{ matrix.variant }})
 
       - name: Save compile cache
         if: always()
@@ -223,14 +243,19 @@ jobs:
           hxcpp-ref: ${{ steps.setup.outputs.hxcpp-ref }}
 
   android:
-    name: Android
+    name: Android (${{ matrix.variant }})
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [regular, optimized]
     permissions:
       contents: write
       actions: write
     env:
       NDK_VERSION: 29.0.13113456
+      VARIANT_SUFFIX: ${{ matrix.variant == 'optimized' && '-Optimized' || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -364,7 +389,10 @@ jobs:
         id: assets
         run: echo "ref=$(git -C assets rev-parse HEAD 2>/dev/null || echo none)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore ASTC cache
+      # The two ASTC caches use different key prefixes on purpose: the optimized one holds textures
+      # made from optimized PNGs, the regular one holds textures made from the original PNGs.
+      - name: Restore ASTC cache (optimized)
+        if: matrix.variant == 'optimized'
         uses: actions/cache@v4
         with:
           path: astc-textures
@@ -373,7 +401,18 @@ jobs:
             astc-v2-${{ hashFiles('astc-compression-data.json', 'tools/optimize_assets.py') }}-
             astc-v2-
 
+      - name: Restore ASTC cache (regular)
+        if: matrix.variant == 'regular'
+        uses: actions/cache@v4
+        with:
+          path: astc-textures
+          key: astc-regular-v1-${{ hashFiles('astc-compression-data.json') }}-${{ steps.assets.outputs.ref }}
+          restore-keys: |
+            astc-regular-v1-${{ hashFiles('astc-compression-data.json') }}-
+            astc-regular-v1-
+
       - name: Optimize Assets
+        if: matrix.variant == 'optimized'
         uses: ./.github/actions/optimize-assets
         with:
           platform: android
@@ -382,26 +421,29 @@ jobs:
       - name: Build
         run: haxelib run lime build android -release -arm64 -DGITHUB_BUILD -DNO_FEATURE_MOBILE_ADVERTISEMENTS -DNO_FEATURE_MOBILE_IAP
 
+      - name: Package APK
+        run: |
+          apk=$(find export/release/android/bin/app/build/outputs/apk -name "*.apk" | head -n 1)
+          if [ -z "$apk" ]; then
+            echo "No APK was produced"
+            exit 1
+          fi
+          cp "$apk" "MultiSlice-Android${VARIANT_SUFFIX}.apk"
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: MultiSlice-Android
-          path: export/release/android/bin/app/build/outputs/apk/**/*.apk
+          name: MultiSlice-Android${{ env.VARIANT_SUFFIX }}
+          path: MultiSlice-Android${{ env.VARIANT_SUFFIX }}.apk
           if-no-files-found: error
           compression-level: 0
-
-      - name: Package pre-release
-        if: github.event_name != 'pull_request'
-        run: |
-          apk=$(find export/release/android/bin/app/build/outputs/apk -name "*.apk" | head -n 1)
-          [ -n "$apk" ] && cp "$apk" MultiSlice-Android.apk
 
       - name: Publish pre-release
         if: github.event_name != 'pull_request'
         uses: ./.github/actions/publish-prerelease
         with:
-          file: MultiSlice-Android.apk
-          platform: Android
+          file: MultiSlice-Android${{ env.VARIANT_SUFFIX }}.apk
+          platform: Android (${{ matrix.variant }})
 
       - name: Save compile cache
         if: always()
@@ -411,12 +453,18 @@ jobs:
           hxcpp-ref: ${{ steps.setup.outputs.hxcpp-ref }}
 
   macos:
-    name: macOS
+    name: macOS (${{ matrix.variant }})
     runs-on: macos-15
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [regular, optimized]
     permissions:
       contents: write
       actions: write
+    env:
+      VARIANT_SUFFIX: ${{ matrix.variant == 'optimized' && '-Optimized' || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -451,6 +499,7 @@ jobs:
         run: haxelib run lime rebuild mac -release -nocffi
 
       - name: Optimize Assets
+        if: matrix.variant == 'optimized'
         uses: ./.github/actions/optimize-assets
         with:
           platform: macos
@@ -477,13 +526,13 @@ jobs:
             echo "No .app was produced"
             exit 1
           fi
-          ditto -c -k --keepParent "$app" MultiSlice-macOS.zip
+          ditto -c -k --keepParent "$app" "MultiSlice-macOS${VARIANT_SUFFIX}.zip"
 
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
-          name: MultiSlice-macOS
-          path: MultiSlice-macOS.zip
+          name: MultiSlice-macOS${{ env.VARIANT_SUFFIX }}
+          path: MultiSlice-macOS${{ env.VARIANT_SUFFIX }}.zip
           if-no-files-found: error
           compression-level: 0
 
@@ -491,8 +540,8 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: ./.github/actions/publish-prerelease
         with:
-          file: MultiSlice-macOS.zip
-          platform: macOS
+          file: MultiSlice-macOS${{ env.VARIANT_SUFFIX }}.zip
+          platform: macOS (${{ matrix.variant }})
 
       - name: Save compile cache
         if: always()
@@ -502,12 +551,18 @@ jobs:
           hxcpp-ref: ${{ steps.setup.outputs.hxcpp-ref }}
 
   ios:
-    name: iOS
+    name: iOS (${{ matrix.variant }})
     runs-on: macos-15
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [regular, optimized]
     permissions:
       contents: write
       actions: write
+    env:
+      VARIANT_SUFFIX: ${{ matrix.variant == 'optimized' && '-Optimized' || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -563,7 +618,10 @@ jobs:
         id: assets
         run: echo "ref=$(git -C assets rev-parse HEAD 2>/dev/null || echo none)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore ASTC cache
+      # The two ASTC caches use different key prefixes on purpose: the optimized one holds textures
+      # made from optimized PNGs, the regular one holds textures made from the original PNGs.
+      - name: Restore ASTC cache (optimized)
+        if: matrix.variant == 'optimized'
         uses: actions/cache@v4
         with:
           path: astc-textures
@@ -572,7 +630,18 @@ jobs:
             astc-v3-ios-${{ hashFiles('astc-compression-data.json', 'tools/optimize_assets.py') }}-
             astc-v3-ios-
 
+      - name: Restore ASTC cache (regular)
+        if: matrix.variant == 'regular'
+        uses: actions/cache@v4
+        with:
+          path: astc-textures
+          key: astc-regular-v1-ios-${{ hashFiles('astc-compression-data.json') }}-${{ steps.assets.outputs.ref }}
+          restore-keys: |
+            astc-regular-v1-ios-${{ hashFiles('astc-compression-data.json') }}-
+            astc-regular-v1-ios-
+
       - name: Optimize Assets
+        if: matrix.variant == 'optimized'
         uses: ./.github/actions/optimize-assets
         with:
           platform: ios
@@ -602,13 +671,13 @@ jobs:
           rm -rf Payload
           mkdir Payload
           cp -R "$app" Payload/
-          zip -qry MultiSlice-iOS.ipa Payload
+          zip -qry "MultiSlice-iOS${VARIANT_SUFFIX}.ipa" Payload
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: MultiSlice-iOS
-          path: MultiSlice-iOS.ipa
+          name: MultiSlice-iOS${{ env.VARIANT_SUFFIX }}
+          path: MultiSlice-iOS${{ env.VARIANT_SUFFIX }}.ipa
           if-no-files-found: error
           compression-level: 0
 
@@ -616,8 +685,8 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: ./.github/actions/publish-prerelease
         with:
-          file: MultiSlice-iOS.ipa
-          platform: iOS
+          file: MultiSlice-iOS${{ env.VARIANT_SUFFIX }}.ipa
+          platform: iOS (${{ matrix.variant }})
 
       - name: Save compile cache
         if: always()
@@ -639,6 +708,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
           BRANCH: ${{ github.ref_name }}
+          # Each result is the combined result of the regular and optimized builds of that platform.
           RESULTS: ${{ needs.windows.result }} ${{ needs.linux.result }} ${{ needs.android.result }} ${{ needs.macos.result }} ${{ needs.ios.result }}
         run: |
           short="${GITHUB_SHA::7}"
@@ -659,7 +729,9 @@ jobs:
             fi
             echo "### Platforms"
             echo
-            echo "| Platform | Result |"
+            echo "Every platform has a regular build (no asset optimization, ASTC only on mobile) and a \`-Optimized\` build (full optimization)."
+            echo
+            echo "| Platform | Result (regular + optimized) |"
             echo "| --- | --- |"
             echo "| Windows | $windows |"
             echo "| Linux | $linux |"
